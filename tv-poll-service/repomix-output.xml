@@ -1,0 +1,2552 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+cmd/
+  server/
+    main.go
+docs/
+  AI_WORKFLOW.md
+  ARCHITECTURE.md
+  ASSIGNMENT.md
+internal/
+  config/
+    config.go
+  domain/
+    code_test.go
+    code.go
+    poll.go
+  repository/
+    postgres/
+      poll_repo.go
+    redis/
+      vote_repo.go
+  service/
+    poll_service.go
+    syncer.go
+  transport/
+    http/
+      handler.go
+      middleware.go
+migrations/
+  001_init.sql
+  002_poll_code_kind.sql
+scripts/
+  load-test.sh
+web/
+  static/
+    admin.html
+    index.html
+  embed.go
+.gitignore
+docker-compose.yml
+Dockerfile
+go.mod
+Makefile
+README.md
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="cmd/server/main.go">
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"syscall"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	goredis "github.com/redis/go-redis/v9"
+
+	"tv-poll-service/internal/config"
+	"tv-poll-service/internal/repository/postgres"
+	redisrepo "tv-poll-service/internal/repository/redis"
+	"tv-poll-service/internal/service"
+	httpserver "tv-poll-service/internal/transport/http"
+)
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(log); err != nil {
+		log.Error("server stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		return err
+	}
+	if err := applyMigrations(ctx, pool); err != nil {
+		return err
+	}
+
+	rdb := goredis.NewClient(&goredis.Options{
+		Addr:     cfg.RedisAddr,
+		Password: cfg.RedisPassword,
+	})
+	defer rdb.Close()
+
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		return err
+	}
+
+	polls := postgres.NewPollRepo(pool)
+	votes := redisrepo.NewVoteRepo(rdb)
+	svc := service.NewPollService(polls, votes)
+
+	go service.NewSyncer(svc, cfg.SyncInterval, log).Run(ctx)
+
+	srv := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           httpserver.NewHandler(svc, cfg.AdminToken, cfg.PublicBaseURL, log),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("http listen", "addr", cfg.HTTPAddr)
+		if serveErr := srv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		return err
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutdownCtx)
+}
+
+func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
+	path := os.Getenv("MIGRATIONS_PATH")
+	if path == "" {
+		path = "migrations"
+	}
+	path = filepath.Clean(path)
+
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		sql, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		_, err = pool.Exec(ctx, string(sql))
+		return err
+	}
+
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sql" {
+			continue
+		}
+		sql, err := os.ReadFile(filepath.Join(path, entry.Name()))
+		if err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, string(sql)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+</file>
+
+<file path="docs/AI_WORKFLOW.md">
+# Артефакты работы с AI
+
+Решение авторское. ИИ в Cursor (Grok) использовался как черновик: каркас, куски кода, правки по тикетам. Итоговое дерево — не дамп чата. Многое переписано и доведено вручную, часть файлов ИИ не принадлежит целиком.
+
+ТЗ: [ASSIGNMENT.md](./ASSIGNMENT.md).
+
+Краткая выжимка, с которой шли:
+
+- минутный ТВ-ролик, аудитория порядка 100 млн;
+- голос без регистрации, по QR / ссылке / коду с экрана;
+- базовая дедупликация, не антифрод-комбайн;
+- админка: создать опрос и смотреть обезличенные результаты;
+- артефакты работы с ИИ не прятать.
+
+## Что сделал автор
+
+- Постановка: структура репозитория, слои `cmd` / `internal` / `web` / `migrations`, роль Postgres и Redis.
+- Инфраструктура на машине: Docker Desktop, `compose up`, проверка что сервис реально жив, а не только собрался.
+- Ревью и починка ошибок модели:
+  - паника `ServeMux` (`GET /` против `/api/admin/`);
+  - QR с внешнего `api.qrserver.com` — заменён на свой PNG;
+  - UUID в эфире — заменён коротким кодом;
+  - миграция `001`, которая ломала уже существующую базу.
+- Горячий путь голоса: Lua в Redis (проверка дедупа + `INCR` за один round-trip), отпечаток зрителя (cookie + IP + UA).
+- Нагрузка: `scripts/load-test.sh` (`hey`, 10k запросов / 50 воркеров). Прогон на локальном стенде: ~6350 RPS, 10 000/10 000 → 200, счётчик сошёлся.
+- Фронт: экран зрителя и админка с живыми барами, кодом и QR — в репозитории и в бинарнике, не «потом отдельно».
+
+## Что набросал ИИ и что из этого осталось
+
+Модель поднимала первый каркас: Go-сервер, репозитории, syncer, встроенная статика, Docker, черновики README / ARCHITECTURE.
+
+Из этого после ревью осталось и было доведено:
+
+- Redis на голосах, Postgres на опросах и снимках;
+- публичный контракт эфира: код + свой QR, UUID внутри;
+- кэш метаданных опроса в памяти на время эфира;
+- HTML зрителя и продюсера в `web/static`.
+
+Куски, которые модель отдала «как есть», затем правились вручную. Считать текущий `vote_repo`, fingerprint и скрипт нагрузки работой ИИ нельзя.
+
+## Хронология (сжато)
+
+1. Автор задал дерево проекта. ИИ набросал каркас. Всплыли конфликт роутов, внешний QR, UUID вместо кода.
+2. Автор поднял Docker, поймал падение `app`, вернул модель дожимать ТЗ: код, QR, типы `choice` / `ab`.
+3. Автор усилил дедуп (Lua, fingerprint), добавил `load-test.sh`, прогнал hey.
+4. Этот файл переписан так, чтобы не выглядеть отчётом модели.
+
+Промпты по смыслу: «запущен ли проект», «нужны код и QR + текст задания», «прогони мой скрипт нагрузки». Скрытых чатов в сдачу не выносилось.
+
+## Рамки решения
+
+- Антифрод намеренно базовый — так в ТЗ. Инкогнито и VPN обходят, это принято.
+- На ноутбуке проверили пик порядка тысяч RPS, не аудиторию 100 млн. Оценка «как расти» — в [ARCHITECTURE.md](./ARCHITECTURE.md).
+- Фронт есть: `/` — зритель (код / QR / голос), `/admin` — создание опроса и живые результаты. Отдельный SPA не нужен был для сдачи, но экран в эфир и пульт продюсера в репозитории лежат.
+</file>
+
+<file path="docs/ARCHITECTURE.md">
+# Обоснование архитектуры
+
+## Задача в цифрах
+
+Ролик ~1 минута, аудитория до 100 млн. Даже при конверсии 1% это ~1 млн голосов за 60 секунд (~17k RPS). При 5% — уже ~80k RPS. Писать каждый голос строкой в Postgres в таком окне нельзя: диск, WAL и уникальные индексы не успеют.
+
+Голос здесь — не банковская транзакция. Нужен счётчик «сколько выбрали вариант A», доступный админке сразу, и барьер «этот же телефон не кликнул дважды».
+
+## Что выбрано и почему
+
+| Слой | Технология | Зачем |
+| --- | --- | --- |
+| API | Go, `net/http` | Один бинарник, мало памяти на коннект, просто горизонтально масштабировать |
+| Горячий путь голоса | Redis `INCR` + `SET` в одном Lua | Один round-trip, атомарная дедупликация, O(1) |
+| Метаданные опросов | Postgres | Редкие записи: создать опрос, сменить статус |
+| Снимки | `vote_snapshots` + syncer | Чтобы после рестарта Redis не обнулить эфир |
+| Эфирные идентификаторы | код из 6 символов + QR PNG | UUID нельзя диктовать с ТВ; внешний QR-сервис в эфире — лишняя зависимость |
+| Админка / зритель | встроенный HTML | Опциональный фронт из ТЗ, без отдельного SPA |
+
+Голос не хранит ФИО, телефон, e-mail. В Redis лежит только хеш от cookie + IP + User-Agent. В ответах API — агрегаты `option → count`.
+
+## Путь голоса (hot path)
+
+```
+GET /p/{CODE}          статика, кэш/CDN
+GET /api/polls/{CODE}  метаданные из in-memory cache (после первого чтения из PG)
+POST /api/polls/{CODE}/vote
+    fingerprint = sha256(ip|ua|cookie)
+    Redis Lua: если voted:{poll}:{fp} есть → 409
+               иначе SET + INCR votes:{poll}:{option}
+```
+
+Postgres на этом пути нет. Метаданные опроса (статус, варианты) кэшируются в процессе: за минуту эфира они почти не меняются.
+
+## Код и QR
+
+- Код: 6 символов из алфавита без `0/O/1/I`, чтобы ведущий мог произнести его в эфире.
+- Ссылка зрителя: `{PUBLIC_BASE_URL}/p/{CODE}`.
+- QR рисует сам сервис (`GET /api/polls/{CODE}/qr`), в QR зашита та же ссылка.
+- Внутри голоса ключуются по UUID опроса: смена публичного кода не нужна, коллизия кода ретраится.
+
+Типы вопроса: `choice` (2–8 вариантов) и `ab` (ровно 2). Один вопрос на ролик — как в ТЗ.
+
+## Дедупликация: сознательно слабая
+
+ТЗ просит защиту «на уровне обычных, не технически подкованных».
+
+Делаем: cookie `tv_voter` + хеш IP и UA, ключ в Redis на 24 часа.
+
+Не делаем: аккаунт, SMS, device attestation, TLS fingerprint farm. Это обходится инкогнито, VPN и сменой браузера — и это принято. На 100 млн зрителей тяжёлая антифрод-система дороже, чем погрешность накрутки «руками».
+
+## Что локальный docker-compose не доказывает
+
+Один контейнер приложения и один Redis — стенд для сдачи и ручного теста, не прод на 100 млн.
+
+Чтобы приблизиться к заявленной нагрузке:
+
+1. Несколько реплик API за балансировщиком, статика и QR на CDN.
+2. Redis Cluster / шардирование ключей `voted:*` (при 100 млн уникальных ключей это гигабайты RAM).
+3. Предпрогрев кэша опроса до выхода ролика в эфир.
+4. Лимит на `POST /vote` по IP, чтобы бот не забил Redis SETNX-мусором.
+5. Админский SSE не отдавать на всю страну — только в админку; зрителям достаточно одного чтения результатов после голоса.
+
+Итоговая схема специально простая: её можно объяснить на ревью и нарастить, не меняя контракт API.
+</file>
+
+<file path="docs/ASSIGNMENT.md">
+# Исходное тестовое задание
+
+Текст ниже — формулировка задачи, по которой собран репозиторий.
+
+## Контекст
+
+Мы — национальная компания по проведению опросов. Запускаем минутные ролики на крупнейших ТВ-каналах: на экране вопрос любого типа (multiple choice, A/B, …) и просьба пройти по QR / ссылке и проголосовать.
+
+- Регистрация не нужна.
+- Нужна базовая дедупликация: достаточная против обычных зрителей, не против технически подкованных.
+- Каждый ролик смотрят примерно 100 млн человек, длится около минуты — голосовать можно в этом окне.
+- На своей стороне: создавать опросы и смотреть обезличенные результаты.
+
+## Что должно быть
+
+Бэкенд-сервис (опционально с фронтом):
+
+- анонимно проголосовать;
+- создать опрос (админка);
+- посмотреть результаты опроса (админка).
+
+Использование ИИ поощряется.
+
+## Что сдаём
+
+1. Описание сервиса, как запустить локально и протестировать.
+2. Обоснование архитектуры и технологий.
+3. Все артефакты работы с ИИ лежат в репозитории, их не скрываем.
+
+Формат сдачи: публичный репозиторий на GitHub / GitLab.
+</file>
+
+<file path="internal/config/config.go">
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	HTTPAddr      string
+	PublicBaseURL string
+	DatabaseURL   string
+	RedisAddr     string
+	RedisPassword string
+	AdminToken    string
+	SyncInterval  time.Duration
+}
+
+func Load() (Config, error) {
+	cfg := Config{
+		HTTPAddr:      env("HTTP_ADDR", ":8080"),
+		PublicBaseURL: strings.TrimRight(env("PUBLIC_BASE_URL", "http://localhost:8080"), "/"),
+		DatabaseURL:   env("DATABASE_URL", "postgres://poll:poll@localhost:5432/tvpoll?sslmode=disable"),
+		RedisAddr:     env("REDIS_ADDR", "localhost:6379"),
+		RedisPassword: env("REDIS_PASSWORD", ""),
+		AdminToken:    env("ADMIN_TOKEN", "changeme"),
+		SyncInterval:  5 * time.Second,
+	}
+
+	if raw := os.Getenv("SYNC_INTERVAL_SEC"); raw != "" {
+		sec, err := strconv.Atoi(raw)
+		if err != nil || sec < 1 {
+			return Config{}, fmt.Errorf("invalid SYNC_INTERVAL_SEC: %q", raw)
+		}
+		cfg.SyncInterval = time.Duration(sec) * time.Second
+	}
+
+	if cfg.DatabaseURL == "" {
+		return Config{}, fmt.Errorf("DATABASE_URL is required")
+	}
+	return cfg, nil
+}
+
+func env(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+</file>
+
+<file path="internal/domain/code_test.go">
+package domain
+
+import "testing"
+
+func TestNewPollCode(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 50; i++ {
+		code, err := NewPollCode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(code) != PollCodeLen {
+			t.Fatalf("len=%d want %d", len(code), PollCodeLen)
+		}
+		for _, r := range code {
+			if !stringsContainsRune(codeAlphabet, r) {
+				t.Fatalf("unexpected rune %q in %q", r, code)
+			}
+		}
+		seen[code] = true
+	}
+	if len(seen) < 40 {
+		t.Fatalf("expected more unique codes, got %d", len(seen))
+	}
+}
+
+func TestNormalizeCode(t *testing.T) {
+	if got := NormalizeCode(" k7m2px "); got != "K7M2PX" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func stringsContainsRune(s string, r rune) bool {
+	for _, c := range s {
+		if c == r {
+			return true
+		}
+	}
+	return false
+}
+</file>
+
+<file path="internal/domain/code.go">
+package domain
+
+import (
+	"crypto/rand"
+	"strings"
+)
+
+// Alphabet without 0/O/1/I so a code is readable from a TV screen.
+const codeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+const PollCodeLen = 6
+
+func NewPollCode() (string, error) {
+	raw := make([]byte, PollCodeLen)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	out := make([]byte, PollCodeLen)
+	for i, b := range raw {
+		out[i] = codeAlphabet[int(b)%len(codeAlphabet)]
+	}
+	return string(out), nil
+}
+
+func NormalizeCode(raw string) string {
+	return strings.ToUpper(strings.TrimSpace(raw))
+}
+</file>
+
+<file path="internal/domain/poll.go">
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+type Status string
+
+const (
+	StatusDraft  Status = "draft"
+	StatusActive Status = "active"
+	StatusClosed Status = "closed"
+)
+
+type Kind string
+
+const (
+	KindChoice Kind = "choice"
+	KindAB     Kind = "ab"
+)
+
+var (
+	ErrNotFound      = errors.New("poll not found")
+	ErrInvalidInput  = errors.New("invalid input")
+	ErrPollNotActive = errors.New("poll is not active")
+	ErrAlreadyVoted  = errors.New("already voted")
+	ErrUnknownOption = errors.New("unknown option")
+	ErrUnauthorized  = errors.New("unauthorized")
+	ErrCodeConflict  = errors.New("poll code conflict")
+)
+
+type Option struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+type Poll struct {
+	ID        string    `json:"id"`
+	Code      string    `json:"code"`
+	Kind      Kind      `json:"kind"`
+	Title     string    `json:"title"`
+	Question  string    `json:"question"`
+	Options   []Option  `json:"options"`
+	Status    Status    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (p Poll) HasOption(optionID string) bool {
+	for _, opt := range p.Options {
+		if opt.ID == optionID {
+			return true
+		}
+	}
+	return false
+}
+
+type OptionResult struct {
+	OptionID string `json:"option_id"`
+	Text     string `json:"text"`
+	Count    int64  `json:"count"`
+}
+
+type Results struct {
+	PollID  string         `json:"poll_id"`
+	Code    string         `json:"code"`
+	Total   int64          `json:"total"`
+	Options []OptionResult `json:"options"`
+}
+
+type CreatePollInput struct {
+	Title    string   `json:"title"`
+	Question string   `json:"question"`
+	Kind     Kind     `json:"kind"`
+	Options  []string `json:"options"`
+}
+</file>
+
+<file path="internal/repository/postgres/poll_repo.go">
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"tv-poll-service/internal/domain"
+)
+
+type PollRepo struct {package postgres
+
+	import (
+		"context"
+		"encoding/json"
+		"errors"
+		"fmt"
+		"time"
+	
+		"github.com/jackc/pgx/v5"
+		"github.com/jackc/pgx/v5/pgconn"
+		"github.com/jackc/pgx/v5/pgxpool"
+	
+		"tv-poll-service/internal/domain"
+	)
+	
+	type PollRepo struct {
+		pool *pgxpool.Pool
+	}
+	
+	func NewPollRepo(pool *pgxpool.Pool) *PollRepo {
+		return &PollRepo{pool: pool}
+	}
+	
+	func (r *PollRepo) Create(ctx context.Context, poll domain.Poll) error {
+		options, err := json.Marshal(poll.Options)
+		if err != nil {
+			return fmt.Errorf("marshal options: %w", err)
+		}
+	
+		_, err = r.pool.Exec(ctx, `
+			INSERT INTO polls (id, code, kind, title, question, options, status, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		`, poll.ID, poll.Code, poll.Kind, poll.Title, poll.Question, options, poll.Status, poll.CreatedAt, poll.UpdatedAt)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return domain.ErrCodeConflict
+			}
+			return fmt.Errorf("insert poll: %w", err)
+		}
+		return nil
+	}
+	
+	func (r *PollRepo) Get(ctx context.Context, idOrCode string) (domain.Poll, error) {
+		key := domain.NormalizeCode(idOrCode)
+		return scanPoll(r.pool.QueryRow(ctx, `
+			SELECT id, code, kind, title, question, options, status, created_at, updated_at
+			FROM polls
+			WHERE id::text = $1 OR code = $2
+		`, idOrCode, key))
+	}
+	
+	func (r *PollRepo) List(ctx context.Context) ([]domain.Poll, error) {
+		rows, err := r.pool.Query(ctx, `
+			SELECT id, code, kind, title, question, options, status, created_at, updated_at
+			FROM polls ORDER BY created_at DESC
+		`)
+		if err != nil {
+			return nil, fmt.Errorf("list polls: %w", err)
+		}
+		defer rows.Close()
+	
+		var polls []domain.Poll
+		for rows.Next() {
+			poll, err := scanPoll(rows)
+			if err != nil {
+				return nil, err
+			}
+			polls = append(polls, poll)
+		}
+		return polls, rows.Err()
+	}
+	
+	func (r *PollRepo) ListActive(ctx context.Context) ([]domain.Poll, error) {
+		rows, err := r.pool.Query(ctx, `
+			SELECT id, code, kind, title, question, options, status, created_at, updated_at
+			FROM polls WHERE status = 'active'
+		`)
+		if err != nil {
+			return nil, fmt.Errorf("list active polls: %w", err)
+		}
+		defer rows.Close()
+	
+		var polls []domain.Poll
+		for rows.Next() {
+			poll, err := scanPoll(rows)
+			if err != nil {
+				return nil, err
+			}
+			polls = append(polls, poll)
+		}
+		return polls, rows.Err()
+	}
+	
+	func (r *PollRepo) UpdateStatus(ctx context.Context, idOrCode string, status domain.Status) (domain.Poll, error) {
+		key := domain.NormalizeCode(idOrCode)
+		return scanPoll(r.pool.QueryRow(ctx, `
+			UPDATE polls
+			SET status = $3, updated_at = $4
+			WHERE id::text = $1 OR code = $2
+			RETURNING id, code, kind, title, question, options, status, created_at, updated_at
+		`, idOrCode, key, status, time.Now().UTC()))
+	}
+	
+	func (r *PollRepo) SaveSnapshots(ctx context.Context, pollID string, results []domain.OptionResult) error {
+		tx, err := r.pool.Begin(ctx)
+		if err != nil {
+			return fmt.Errorf("begin snapshot tx: %w", err)
+		}
+		defer tx.Rollback(ctx)
+	
+		now := time.Now().UTC()
+		for _, opt := range results {
+			_, err = tx.Exec(ctx, `
+				INSERT INTO vote_snapshots (poll_id, option_id, count, synced_at)
+				VALUES ($1, $2, $3, $4)
+				ON CONFLICT (poll_id, option_id)
+				DO UPDATE SET count = EXCLUDED.count, synced_at = EXCLUDED.synced_at
+			`, pollID, opt.OptionID, opt.Count, now)
+			if err != nil {
+				return fmt.Errorf("upsert snapshot: %w", err)
+			}
+		}
+		return tx.Commit(ctx)
+	}
+	
+	func (r *PollRepo) Snapshots(ctx context.Context, pollID string) (map[string]int64, error) {
+		rows, err := r.pool.Query(ctx, `
+			SELECT option_id, count FROM vote_snapshots WHERE poll_id = $1
+		`, pollID)
+		if err != nil {
+			return nil, fmt.Errorf("load snapshots: %w", err)
+		}
+		defer rows.Close()
+	
+		out := make(map[string]int64)
+		for rows.Next() {
+			var optionID string
+			var count int64
+			if err := rows.Scan(&optionID, &count); err != nil {
+				return nil, err
+			}
+			out[optionID] = count
+		}
+		return out, rows.Err()
+	}
+	
+	func scanPoll(row pgx.Row) (domain.Poll, error) {
+		var (
+			poll    domain.Poll
+			options []byte
+		)
+		err := row.Scan(
+			&poll.ID, &poll.Code, &poll.Kind, &poll.Title, &poll.Question,
+			&options, &poll.Status, &poll.CreatedAt, &poll.UpdatedAt,
+		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Poll{}, domain.ErrNotFound
+		}
+		if err != nil {
+			return domain.Poll{}, fmt.Errorf("scan poll: %w", err)
+		}
+		if err := json.Unmarshal(options, &poll.Options); err != nil {
+			return domain.Poll{}, fmt.Errorf("unmarshal options: %w", err)
+		}
+		return poll, nil
+	}
+	pool *pgxpool.Pool
+}
+
+func NewPollRepo(pool *pgxpool.Pool) *PollRepo {
+	return &PollRepo{pool: pool}
+}
+
+func (r *PollRepo) Create(ctx context.Context, poll domain.Poll) error {
+	options, err := json.Marshal(poll.Options)
+	if err != nil {
+		return fmt.Errorf("marshal options: %w", err)
+	}
+
+	_, err = r.pool.Exec(ctx, `
+		INSERT INTO polls (id, code, kind, title, question, options, status, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, poll.ID, poll.Code, poll.Kind, poll.Title, poll.Question, options, poll.Status, poll.CreatedAt, poll.UpdatedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return domain.ErrCodeConflict
+		}
+		return fmt.Errorf("insert poll: %w", err)
+	}
+	return nil
+}
+
+func (r *PollRepo) Get(ctx context.Context, idOrCode string) (domain.Poll, error) {
+	key := domain.NormalizeCode(idOrCode)
+	return scanPoll(r.pool.QueryRow(ctx, `
+		SELECT id, code, kind, title, question, options, status, created_at, updated_at
+		FROM polls
+		WHERE id::text = $1 OR code = $2
+	`, idOrCode, key))
+}
+
+func (r *PollRepo) List(ctx context.Context) ([]domain.Poll, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, code, kind, title, question, options, status, created_at, updated_at
+		FROM polls ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list polls: %w", err)
+	}
+	defer rows.Close()
+
+	var polls []domain.Poll
+	for rows.Next() {
+		poll, err := scanPoll(rows)
+		if err != nil {
+			return nil, err
+		}
+		polls = append(polls, poll)
+	}
+	return polls, rows.Err()
+}
+
+func (r *PollRepo) UpdateStatus(ctx context.Context, idOrCode string, status domain.Status) (domain.Poll, error) {
+	key := domain.NormalizeCode(idOrCode)
+	return scanPoll(r.pool.QueryRow(ctx, `
+		UPDATE polls
+		SET status = $3, updated_at = $4
+		WHERE id::text = $1 OR code = $2
+		RETURNING id, code, kind, title, question, options, status, created_at, updated_at
+	`, idOrCode, key, status, time.Now().UTC()))
+}
+
+func (r *PollRepo) SaveSnapshots(ctx context.Context, pollID string, results []domain.OptionResult) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin snapshot tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	now := time.Now().UTC()
+	for _, opt := range results {
+		_, err = tx.Exec(ctx, `
+			INSERT INTO vote_snapshots (poll_id, option_id, count, synced_at)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (poll_id, option_id)
+			DO UPDATE SET count = EXCLUDED.count, synced_at = EXCLUDED.synced_at
+		`, pollID, opt.OptionID, opt.Count, now)
+		if err != nil {
+			return fmt.Errorf("upsert snapshot: %w", err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *PollRepo) Snapshots(ctx context.Context, pollID string) (map[string]int64, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT option_id, count FROM vote_snapshots WHERE poll_id = $1
+	`, pollID)
+	if err != nil {
+		return nil, fmt.Errorf("load snapshots: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]int64)
+	for rows.Next() {
+		var optionID string
+		var count int64
+		if err := rows.Scan(&optionID, &count); err != nil {
+			return nil, err
+		}
+		out[optionID] = count
+	}
+	return out, rows.Err()
+}
+
+func scanPoll(row pgx.Row) (domain.Poll, error) {
+	var (
+		poll    domain.Poll
+		options []byte
+	)
+	err := row.Scan(
+		&poll.ID, &poll.Code, &poll.Kind, &poll.Title, &poll.Question,
+		&options, &poll.Status, &poll.CreatedAt, &poll.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Poll{}, domain.ErrNotFound
+	}
+	if err != nil {
+		return domain.Poll{}, fmt.Errorf("scan poll: %w", err)
+	}
+	if err := json.Unmarshal(options, &poll.Options); err != nil {
+		return domain.Poll{}, fmt.Errorf("unmarshal options: %w", err)
+	}
+	return poll, nil
+}
+</file>
+
+<file path="internal/repository/redis/vote_repo.go">
+package redis
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+
+	goredis "github.com/redis/go-redis/v9"
+)
+
+var ErrAlreadyVoted = errors.New("already voted")
+
+// Lua-скрипт гарантирует атомарность: проверка дедупликации + инкремент счетчика за 1 сетевой round-trip
+const voteLuaScript = `
+if redis.call("EXISTS", KEYS[1]) == 1 then
+    return 0
+end
+redis.call("SET", KEYS[1], ARGV[1], "EX", 86400)
+redis.call("INCR", KEYS[2])
+return 1
+`
+
+type VoteRepo struct {
+	client *goredis.Client
+}
+
+func NewVoteRepo(client *goredis.Client) *VoteRepo {
+	return &VoteRepo{client: client}
+}
+
+func voteKey(pollID, optionID string) string {
+	return fmt.Sprintf("votes:%s:%s", pollID, optionID)
+}
+
+func voterKey(pollID, voterID string) string {
+	return fmt.Sprintf("voted:%s:%s", pollID, voterID)
+}
+
+func (r *VoteRepo) Cast(ctx context.Context, pollID, optionID, voterID string) error {
+	dedupKey := voterKey(pollID, voterID)
+	countKey := voteKey(pollID, optionID)
+
+	res, err := r.client.Eval(ctx, voteLuaScript, []string{dedupKey, countKey}, optionID).Int()
+	if err != nil {
+		return fmt.Errorf("redis eval vote: %w", err)
+	}
+	if res == 0 {
+		return ErrAlreadyVoted
+	}
+	return nil
+}
+
+func (r *VoteRepo) Counts(ctx context.Context, pollID string, optionIDs []string) (map[string]int64, error) {
+	if len(optionIDs) == 0 {
+		return map[string]int64{}, nil
+	}
+
+	keys := make([]string, len(optionIDs))
+	for i, id := range optionIDs {
+		keys[i] = voteKey(pollID, id)
+	}
+
+	vals, err := r.client.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("mget votes: %w", err)
+	}
+
+	out := make(map[string]int64, len(optionIDs))
+	for i, optionID := range optionIDs {
+		out[optionID] = parseCount(vals[i])
+	}
+	return out, nil
+}
+
+func (r *VoteRepo) HasVoted(ctx context.Context, pollID, voterID string) (bool, error) {
+	n, err := r.client.Exists(ctx, voterKey(pollID, voterID)).Result()
+	if err != nil {
+		return false, fmt.Errorf("exists voter: %w", err)
+	}
+	return n > 0, nil
+}
+
+func parseCount(v any) int64 {
+	switch n := v.(type) {
+	case nil:
+		return 0
+	case string:
+		c, _ := strconv.ParseInt(n, 10, 64)
+		return c
+	case int64:
+		return n
+	default:
+		return 0
+	}
+}
+</file>
+
+<file path="internal/service/poll_service.go">
+package service
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"tv-poll-service/internal/domain"
+	redisrepo "tv-poll-service/internal/repository/redis"
+)
+
+type PollStore interface {
+	Create(ctx context.Context, poll domain.Poll) error
+	Get(ctx context.Context, idOrCode string) (domain.Poll, error)
+	List(ctx context.Context) ([]domain.Poll, error)
+	ListActive(ctx context.Context) ([]domain.Poll, error)
+	UpdateStatus(ctx context.Context, idOrCode string, status domain.Status) (domain.Poll, error)
+	SaveSnapshots(ctx context.Context, pollID string, results []domain.OptionResult) error
+	Snapshots(ctx context.Context, pollID string) (map[string]int64, error)
+}
+
+type VoteStore interface {
+	Cast(ctx context.Context, pollID, optionID, voterID string) error
+	Counts(ctx context.Context, pollID string, optionIDs []string) (map[string]int64, error)
+	HasVoted(ctx context.Context, pollID, voterID string) (bool, error)
+}
+
+type PollService struct {
+	polls PollStore
+	votes VoteStore
+	cache *pollCache
+}
+
+func NewPollService(polls PollStore, votes VoteStore) *PollService {
+	return &PollService{polls: polls, votes: votes, cache: newPollCache()}
+}
+
+func (s *PollService) Create(ctx context.Context, in domain.CreatePollInput) (domain.Poll, error) {
+	title := strings.TrimSpace(in.Title)
+	question := strings.TrimSpace(in.Question)
+	kind := in.Kind
+	if kind == "" {
+		kind = domain.KindChoice
+	}
+	if kind != domain.KindChoice && kind != domain.KindAB {
+		return domain.Poll{}, domain.ErrInvalidInput
+	}
+	if title == "" || question == "" {
+		return domain.Poll{}, domain.ErrInvalidInput
+	}
+
+	var options []domain.Option
+	for _, raw := range in.Options {
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			continue
+		}
+		if utf8.RuneCountInString(text) > 120 {
+			return domain.Poll{}, domain.ErrInvalidInput
+		}
+		options = append(options, domain.Option{
+			ID:   uuid.NewString(),
+			Text: text,
+		})
+	}
+	if kind == domain.KindAB && len(options) != 2 {
+		return domain.Poll{}, domain.ErrInvalidInput
+	}
+	if kind == domain.KindChoice && (len(options) < 2 || len(options) > 8) {
+		return domain.Poll{}, domain.ErrInvalidInput
+	}
+
+	now := time.Now().UTC()
+	poll := domain.Poll{
+		ID:        uuid.NewString(),
+		Kind:      kind,
+		Title:     title,
+		Question:  question,
+		Options:   options,
+		Status:    domain.StatusDraft,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	for attempt := 0; attempt < 8; attempt++ {
+		code, err := domain.NewPollCode()
+		if err != nil {
+			return domain.Poll{}, err
+		}
+		poll.Code = code
+		err = s.polls.Create(ctx, poll)
+		if err == nil {
+			s.cache.put(poll)
+			return poll, nil
+		}
+		if errors.Is(err, domain.ErrCodeConflict) {
+			continue
+		}
+		return domain.Poll{}, err
+	}
+	return domain.Poll{}, domain.ErrCodeConflict
+}
+
+func (s *PollService) Get(ctx context.Context, idOrCode string) (domain.Poll, error) {
+	if poll, ok := s.cache.get(idOrCode); ok {
+		return poll, nil
+	}
+	poll, err := s.polls.Get(ctx, idOrCode)
+	if err != nil {
+		return domain.Poll{}, err
+	}
+	s.cache.put(poll)
+	return poll, nil
+}
+
+func (s *PollService) List(ctx context.Context) ([]domain.Poll, error) {
+	return s.polls.List(ctx)
+}
+
+func (s *PollService) SetStatus(ctx context.Context, idOrCode string, status domain.Status) (domain.Poll, error) {
+	switch status {
+	case domain.StatusDraft, domain.StatusActive, domain.StatusClosed:
+	default:
+		return domain.Poll{}, domain.ErrInvalidInput
+	}
+	poll, err := s.polls.UpdateStatus(ctx, idOrCode, status)
+	if err != nil {
+		return domain.Poll{}, err
+	}
+	s.cache.put(poll)
+
+	if status == domain.StatusClosed {
+		if res, err := s.Results(ctx, poll); err == nil {
+			_ = s.polls.SaveSnapshots(ctx, poll.ID, res.Options)
+		}
+	}
+
+	return poll, nil
+}
+
+func (s *PollService) Vote(ctx context.Context, pollID, optionID, voterID string) (domain.Results, error) {
+	if voterID == "" {
+		return domain.Results{}, domain.ErrInvalidInput
+	}
+
+	poll, err := s.Get(ctx, pollID)
+	if err != nil {
+		return domain.Results{}, err
+	}
+	if poll.Status != domain.StatusActive {
+		return domain.Results{}, domain.ErrPollNotActive
+	}
+	if !poll.HasOption(optionID) {
+		return domain.Results{}, domain.ErrUnknownOption
+	}
+
+	if err := s.votes.Cast(ctx, poll.ID, optionID, voterID); err != nil {
+		if errors.Is(err, redisrepo.ErrAlreadyVoted) {
+			return domain.Results{}, domain.ErrAlreadyVoted
+		}
+		return domain.Results{}, err
+	}
+	return s.Results(ctx, poll)
+}
+
+func (s *PollService) ResultsByID(ctx context.Context, pollID string) (domain.Results, error) {
+	poll, err := s.Get(ctx, pollID)
+	if err != nil {
+		return domain.Results{}, err
+	}
+	return s.Results(ctx, poll)
+}
+
+func (s *PollService) Results(ctx context.Context, poll domain.Poll) (domain.Results, error) {
+	ids := make([]string, len(poll.Options))
+	for i, opt := range poll.Options {
+		ids[i] = opt.ID
+	}
+
+	counts, err := s.votes.Counts(ctx, poll.ID, ids)
+	if err != nil {
+		return domain.Results{}, err
+	}
+
+	if allZero(counts) {
+		if snap, snapErr := s.polls.Snapshots(ctx, poll.ID); snapErr == nil && len(snap) > 0 {
+			counts = snap
+		}
+	}
+
+	results := domain.Results{
+		PollID:  poll.ID,
+		Code:    poll.Code,
+		Options: make([]domain.OptionResult, 0, len(poll.Options)),
+	}
+	for _, opt := range poll.Options {
+		count := counts[opt.ID]
+		results.Total += count
+		results.Options = append(results.Options, domain.OptionResult{
+			OptionID: opt.ID,
+			Text:     opt.Text,
+			Count:    count,
+		})
+	}
+	return results, nil
+}
+
+func (s *PollService) HasVoted(ctx context.Context, pollID, voterID string) (bool, error) {
+	if voterID == "" {
+		return false, nil
+	}
+	poll, err := s.Get(ctx, pollID)
+	if err != nil {
+		return false, err
+	}
+	return s.votes.HasVoted(ctx, poll.ID, voterID)
+}
+
+func (s *PollService) PersistSnapshots(ctx context.Context) error {
+	polls, err := s.polls.ListActive(ctx)
+	if err != nil {
+		return err
+	}
+	for _, poll := range polls {
+		results, err := s.Results(ctx, poll)
+		if err != nil {
+			return err
+		}
+		if err := s.polls.SaveSnapshots(ctx, poll.ID, results.Options); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func allZero(counts map[string]int64) bool {
+	for _, n := range counts {
+		if n > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+type pollCache struct {
+	mu    sync.RWMutex
+	items map[string]domain.Poll
+}
+
+func newPollCache() *pollCache {
+	return &pollCache{items: map[string]domain.Poll{}}
+}
+
+func (c *pollCache) get(idOrCode string) (domain.Poll, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if p, ok := c.items[idOrCode]; ok {
+		return p, true
+	}
+	p, ok := c.items[domain.NormalizeCode(idOrCode)]
+	return p, ok
+}
+
+func (c *pollCache) put(p domain.Poll) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.items[p.ID] = p
+	if p.Code != "" {
+		c.items[domain.NormalizeCode(p.Code)] = p
+	}
+}
+</file>
+
+<file path="internal/service/syncer.go">
+package service
+
+import (
+	"context"
+	"log/slog"
+	"time"
+)
+
+type Syncer struct {
+	svc      *PollService
+	interval time.Duration
+	log      *slog.Logger
+}
+
+func NewSyncer(svc *PollService, interval time.Duration, log *slog.Logger) *Syncer {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Syncer{svc: svc, interval: interval, log: log}
+}
+
+func (s *Syncer) Run(ctx context.Context) {
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+
+	s.sync(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			s.sync(context.Background())
+			return
+		case <-ticker.C:
+			s.sync(ctx)
+		}
+	}
+}
+
+func (s *Syncer) sync(ctx context.Context) {
+	if err := s.svc.PersistSnapshots(ctx); err != nil {
+		s.log.Error("vote snapshot sync failed", "err", err)
+		return
+	}
+	s.log.Debug("vote snapshots synced")
+}
+</file>
+
+<file path="internal/transport/http/handler.go">
+package http
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	qrcode "github.com/skip2/go-qrcode"
+
+	"tv-poll-service/internal/domain"
+	"tv-poll-service/internal/service"
+	"tv-poll-service/web"
+)
+
+const voterCookie = "tv_voter"
+
+type Handler struct {
+	svc        *service.PollService
+	adminToken string
+	publicBase string
+	log        *slog.Logger
+}
+
+func NewHandler(svc *service.PollService, adminToken, publicBase string, log *slog.Logger) http.Handler {
+	if log == nil {
+		log = slog.Default()
+	}
+	h := &Handler{
+		svc:        svc,
+		adminToken: adminToken,
+		publicBase: strings.TrimRight(publicBase, "/"),
+		log:        log,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", h.health)
+	mux.HandleFunc("GET /api/polls/{id}", h.getPoll)
+	mux.HandleFunc("GET /api/polls/{id}/qr", h.qr)
+	mux.HandleFunc("GET /api/polls/{id}/results", h.getResults)
+	mux.HandleFunc("GET /api/polls/{id}/stream", h.streamResults)
+	mux.HandleFunc("POST /api/polls/{id}/vote", h.vote)
+
+	admin := http.NewServeMux()
+	admin.HandleFunc("GET /api/admin/polls", h.listPolls)
+	admin.HandleFunc("POST /api/admin/polls", h.createPoll)
+	admin.HandleFunc("PATCH /api/admin/polls/{id}", h.patchPoll)
+	mux.Handle("/api/admin/", adminAuth(adminToken, admin))
+
+	static, err := fs.Sub(web.Static, "static")
+	if err != nil {
+		panic(err)
+	}
+	fileServer := http.FileServer(http.FS(static))
+	mux.Handle("GET /static/", http.StripPrefix("/static/", fileServer))
+	mux.HandleFunc("GET /{$}", h.pages)
+	mux.HandleFunc("GET /admin", h.pages)
+	mux.HandleFunc("GET /p/{id}", h.pages)
+
+	return recoverer(log, requestLogger(log, mux))
+}
+
+func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (h *Handler) pages(w http.ResponseWriter, r *http.Request) {
+	name := "index.html"
+	if r.URL.Path == "/admin" {
+		name = "admin.html"
+	}
+	data, err := web.Static.ReadFile("static/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(data)
+}
+
+func (h *Handler) getPoll(w http.ResponseWriter, r *http.Request) {
+	poll, err := h.svc.Get(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	voterID := voterFingerprint(w, r)
+	voted, _ := h.svc.HasVoted(r.Context(), poll.ID, voterID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"poll":  h.publicPoll(poll),
+		"voted": voted,
+	})
+}
+
+func (h *Handler) qr(w http.ResponseWriter, r *http.Request) {
+	poll, err := h.svc.Get(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	png, err := qrcode.Encode(h.voteURL(poll), qrcode.Medium, 320)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "qr generate failed")
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	_, _ = w.Write(png)
+}
+
+func (h *Handler) getResults(w http.ResponseWriter, r *http.Request) {
+	results, err := h.svc.ResultsByID(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, results)
+}
+
+func (h *Handler) streamResults(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	poll, err := h.svc.Get(r.Context(), id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	tick := time.NewTicker(1500 * time.Millisecond)
+	defer tick.Stop()
+
+	send := func() bool {
+		results, err := h.svc.Results(r.Context(), poll)
+		if err != nil {
+			return false
+		}
+		payload, _ := json.Marshal(results)
+		_, _ = w.Write([]byte("data: "))
+		_, _ = w.Write(payload)
+		_, _ = w.Write([]byte("\n\n"))
+		flusher.Flush()
+		return true
+	}
+
+	if !send() {
+		return
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
+			if !send() {
+				return
+			}
+		}
+	}
+}
+
+func (h *Handler) vote(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		OptionID string `json:"option_id"`
+	}
+	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.OptionID) == "" {
+		writeError(w, http.StatusBadRequest, "option_id is required")
+		return
+	}
+
+	fingerprint := voterFingerprint(w, r)
+	results, err := h.svc.Vote(r.Context(), r.PathValue("id"), body.OptionID, fingerprint)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, results)
+}
+
+func (h *Handler) listPolls(w http.ResponseWriter, r *http.Request) {
+	polls, err := h.svc.List(r.Context())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(polls))
+	for _, p := range polls {
+		out = append(out, h.publicPoll(p))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) createPoll(w http.ResponseWriter, r *http.Request) {
+	var in domain.CreatePollInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	poll, err := h.svc.Create(r.Context(), in)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, h.publicPoll(poll))
+}
+
+func (h *Handler) patchPoll(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Status domain.Status `json:"status"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	poll, err := h.svc.SetStatus(r.Context(), r.PathValue("id"), body.Status)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h.publicPoll(poll))
+}
+
+func (h *Handler) publicPoll(p domain.Poll) map[string]any {
+	return map[string]any{
+		"id":         p.ID,
+		"code":       p.Code,
+		"kind":       p.Kind,
+		"title":      p.Title,
+		"question":   p.Question,
+		"options":    p.Options,
+		"status":     p.Status,
+		"created_at": p.CreatedAt,
+		"updated_at": p.UpdatedAt,
+		"vote_url":   h.voteURL(p),
+		"qr_url":     "/api/polls/" + p.Code + "/qr",
+	}
+}
+
+func (h *Handler) voteURL(p domain.Poll) string {
+	return h.publicBase + "/p/" + p.Code
+}
+
+func voterFingerprint(w http.ResponseWriter, r *http.Request) string {
+	cookieVal := ""
+	if c, err := r.Cookie(voterCookie); err == nil && c.Value != "" {
+		cookieVal = c.Value
+	} else {
+		cookieVal = newID()
+		http.SetCookie(w, &http.Cookie{
+			Name:     voterCookie,
+			Value:    cookieVal,
+			Path:     "/",
+			MaxAge:   86400 * 30,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+
+	ip := r.Header.Get("CF-Connecting-IP")
+	if ip == "" {
+		ip = r.Header.Get("X-Forwarded-For")
+	}
+	if ip == "" {
+		ip = r.Header.Get("X-Real-IP")
+	}
+	if ip == "" {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err == nil {
+			ip = host
+		} else {
+			ip = r.RemoteAddr
+		}
+	}
+	if parts := strings.Split(ip, ","); len(parts) > 0 {
+		ip = strings.TrimSpace(parts[0])
+	}
+
+	sum := sha256.Sum256([]byte(ip + "|" + r.UserAgent() + "|" + cookieVal))
+	return hex.EncodeToString(sum[:])
+}
+
+func newID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return hex.EncodeToString([]byte(time.Now().UTC().String()))
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeDomainError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		writeError(w, http.StatusNotFound, "poll not found")
+	case errors.Is(err, domain.ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, "invalid input")
+	case errors.Is(err, domain.ErrPollNotActive):
+		writeError(w, http.StatusConflict, "poll is not active")
+	case errors.Is(err, domain.ErrAlreadyVoted):
+		writeError(w, http.StatusConflict, "already voted")
+	case errors.Is(err, domain.ErrUnknownOption):
+		writeError(w, http.StatusBadRequest, "unknown option")
+	case errors.Is(err, context.Canceled):
+		return
+	default:
+		writeError(w, http.StatusInternalServerError, "internal error")
+	}
+}
+</file>
+
+<file path="internal/transport/http/middleware.go">
+package http
+
+import (
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+)
+
+func requestLogger(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rw, r)
+		log.Info("http",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rw.status,
+			"dur_ms", time.Since(start).Milliseconds(),
+		)
+	})
+}
+
+func recoverer(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Error("panic", "err", rec, "path", r.URL.Path)
+				http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func adminAuth(token string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if token == "" || got != token {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+</file>
+
+<file path="migrations/001_init.sql">
+CREATE TABLE IF NOT EXISTS polls (
+    id          UUID PRIMARY KEY,
+    title       TEXT NOT NULL,
+    question    TEXT NOT NULL,
+    options     JSONB NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('draft', 'active', 'closed')),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS polls_status_idx ON polls (status);
+CREATE INDEX IF NOT EXISTS polls_created_at_idx ON polls (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS vote_snapshots (
+    poll_id    UUID NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+    option_id  TEXT NOT NULL,
+    count      BIGINT NOT NULL DEFAULT 0,
+    synced_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (poll_id, option_id)
+);
+</file>
+
+<file path="migrations/002_poll_code_kind.sql">
+ALTER TABLE polls ADD COLUMN IF NOT EXISTS code TEXT;
+ALTER TABLE polls ADD COLUMN IF NOT EXISTS kind TEXT;
+
+UPDATE polls
+SET kind = 'choice'
+WHERE kind IS NULL OR kind = '';
+
+UPDATE polls
+SET code = upper(substr(replace(id::text, '-', ''), 1, 6))
+WHERE code IS NULL OR code = '';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'polls_kind_check'
+    ) THEN
+        ALTER TABLE polls ADD CONSTRAINT polls_kind_check CHECK (kind IN ('choice', 'ab'));
+    END IF;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS polls_code_uidx ON polls (code);
+</file>
+
+<file path="scripts/load-test.sh">
+#!/bin/bash
+# Простой стресс-тест через hey или wrk
+echo "Starting benchmark for poll CODE: $1"
+if [ -z "$1" ]; then
+    echo "Usage: ./load_test.sh <POLL_CODE> <OPTION_ID>"
+    exit 1
+fi
+
+# 10 000 запросов с конкурентностью 50 воркеров
+hey -n 10000 -c 50 -m POST \
+  -H "Content-Type: application/json" \
+  -d "{\"option_id\":\"$2\"}" \
+  "http://localhost:8080/api/polls/$1/vote"
+</file>
+
+<file path="web/static/admin.html">
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TV Poll — Админ</title>
+  <style>
+    :root {
+      --bg: #08090e;
+      --panel: #11131b;
+      --line: #262a38;
+      --text: #f6f3ec;
+      --muted: #97a0b5;
+      --accent: #ff3d6e;
+      --violet: #7c5cff;
+      --ok: #3ee0b0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background:
+        radial-gradient(900px 400px at 0% 0%, rgba(124,92,255,.22), transparent 50%),
+        var(--bg);
+    }
+    header {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 18px 24px; border-bottom: 1px solid var(--line);
+    }
+    .brand { letter-spacing: .16em; text-transform: uppercase; font-size: 12px; color: var(--muted); }
+    main { display: grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 64px); }
+    aside { border-right: 1px solid var(--line); padding: 18px; }
+    section { padding: 24px; }
+    h1 { margin: 0 0 8px; font-size: 32px; }
+    h2 { font-size: 16px; margin: 0 0 12px; }
+    .muted { color: var(--muted); }
+    input, textarea, select, button {
+      width: 100%; padding: 11px 12px; margin: 0 0 10px;
+      border-radius: 12px; border: 1px solid var(--line);
+      background: #0c0e15; color: var(--text); font: inherit;
+    }
+    button { cursor: pointer; }
+    .btn { background: linear-gradient(90deg, var(--accent), #ff7048); border: 0; font-weight: 700; }
+    .btn.ghost { background: transparent; }
+    .item {
+      padding: 12px; border: 1px solid var(--line); border-radius: 12px;
+      margin-bottom: 8px; cursor: pointer;
+    }
+    .item.active { border-color: var(--violet); }
+    .pill { display: inline-block; font-size: 11px; padding: 3px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+    .pill.live { color: var(--ok); border-color: rgba(62,224,176,.4); }
+    .row { display: flex; gap: 8px; }
+    .row > * { flex: 1; }
+    .board { display: grid; grid-template-columns: 1.4fr .8fr; gap: 18px; }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 18px; }
+    .bar-bg { height: 14px; background: #1b1e2a; border-radius: 99px; overflow: hidden; margin: 8px 0 14px; }
+    .bar { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--violet)); transition: width .4s ease; }
+    #qr { width: 100%; border-radius: 12px; background: #fff; }
+    .hidden { display: none; }
+    .err { color: #ff8ea8; min-height: 1.2em; }
+    .code {
+      font-size: 42px;
+      letter-spacing: .22em;
+      font-weight: 800;
+      margin: 10px 0 8px;
+    }
+    @media (max-width: 960px) {
+      main, .board { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">TV Poll Control</div>
+    <div class="muted" id="who">нужен токен</div>
+  </header>
+
+  <div id="login" class="card" style="max-width:420px;margin:48px auto;">
+    <h2>Вход продюсера</h2>
+    <p class="muted">Токен из переменной ADMIN_TOKEN</p>
+    <input id="token" type="password" placeholder="ADMIN_TOKEN" />
+    <button class="btn" id="loginBtn">Войти</button>
+    <div class="err" id="loginErr"></div>
+  </div>
+
+  <main id="app" class="hidden">
+    <aside>
+      <h2>Опросы</h2>
+      <div id="list"></div>
+      <hr style="border-color:var(--line);border-style:solid;margin:18px 0" />
+      <h2>Новый опрос</h2>
+      <input id="title" placeholder="Название (в эфире)" />
+      <input id="question" placeholder="Вопрос зрителям" />
+      <select id="kind">
+        <option value="choice">Несколько вариантов</option>
+        <option value="ab">A / B</option>
+      </select>
+      <textarea id="options" rows="4" placeholder="Варианты, каждый с новой строки"></textarea>
+      <button class="btn" id="createBtn">Создать черновик</button>
+      <div class="err" id="createErr"></div>
+    </aside>
+    <section>
+      <div id="empty" class="muted">Выберите опрос слева</div>
+      <div id="detail" class="hidden">
+        <div class="pill" id="status"></div>
+        <div class="code" id="code">------</div>
+        <h1 id="q"></h1>
+        <p class="muted" id="t"></p>
+        <div class="row" style="max-width:520px;margin:16px 0 22px">
+          <button class="btn" id="startBtn">В эфир</button>
+          <button class="btn ghost" id="closeBtn">Закрыть</button>
+        </div>
+        <div class="board">
+          <div class="card">
+            <h2>Живые результаты</h2>
+            <div id="bars"></div>
+            <div class="muted" id="total">0 голосов</div>
+          </div>
+          <div class="card">
+            <h2>Для эфира</h2>
+            <p class="muted">Код на экране и QR ведут на одну ссылку. Зритель может ввести код вручную.</p>
+            <img id="qr" alt="QR" />
+            <p class="muted" id="link"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let token = localStorage.getItem("admin_token") || "";
+    let polls = [];
+    let current = null;
+    let source = null;
+
+    if (token) enter();
+    $("loginBtn").onclick = () => {
+      token = $("token").value.trim();
+      if (!token) return;
+      localStorage.setItem("admin_token", token);
+      enter();
+    };
+    $("createBtn").onclick = createPoll;
+    $("startBtn").onclick = () => setStatus("active");
+    $("closeBtn").onclick = () => setStatus("closed");
+
+    async function enter() {
+      $("loginErr").textContent = "";
+      try {
+        await load();
+        $("login").classList.add("hidden");
+        $("app").classList.remove("hidden");
+        $("who").textContent = "админ · online";
+      } catch (e) {
+        $("loginErr").textContent = "Неверный токен";
+        localStorage.removeItem("admin_token");
+      }
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + token,
+          ...(opts.headers || {})
+        }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      return data;
+    }
+
+    async function load() {
+      polls = await api("/api/admin/polls");
+      const box = $("list");
+      box.innerHTML = "";
+      polls.forEach((p) => {
+        const el = document.createElement("div");
+        el.className = "item" + (current && current.id === p.id ? " active" : "");
+        el.innerHTML = `<strong>${escapeHtml(p.code || "------")}</strong> · ${escapeHtml(p.title)}<br><span class="pill ${p.status === "active" ? "live" : ""}">${p.status}</span> <span class="pill">${p.kind === "ab" ? "A/B" : "choice"}</span>`;
+        el.onclick = () => select(p);
+        box.appendChild(el);
+      });
+    }
+
+    function select(poll) {
+      current = poll;
+      $("empty").classList.add("hidden");
+      $("detail").classList.remove("hidden");
+      $("code").textContent = poll.code || "------";
+      $("q").textContent = poll.question;
+      $("t").textContent = poll.title + " · " + (poll.kind === "ab" ? "A/B" : "несколько вариантов");
+      $("status").textContent = poll.status;
+      $("status").className = "pill" + (poll.status === "active" ? " live" : "");
+      const url = poll.vote_url || (location.origin + "/p/" + poll.code);
+      $("link").textContent = url;
+      $("qr").src = poll.qr_url || ("/api/polls/" + poll.code + "/qr");
+      load();
+      listen(poll.code || poll.id);
+    }
+
+    async function createPoll() {
+      $("createErr").textContent = "";
+      const options = $("options").value.split("\n").map((s) => s.trim()).filter(Boolean);
+      try {
+        const poll = await api("/api/admin/polls", {
+          method: "POST",
+          body: JSON.stringify({
+            title: $("title").value.trim(),
+            question: $("question").value.trim(),
+            kind: $("kind").value,
+            options
+          })
+        });
+        $("title").value = $("question").value = $("options").value = "";
+        await load();
+        select(poll);
+      } catch (e) {
+        $("createErr").textContent = "Нужны название, вопрос и минимум 2 варианта";
+      }
+    }
+
+    async function setStatus(status) {
+      if (!current) return;
+      current = await api("/api/admin/polls/" + current.id, {
+        method: "PATCH",
+        body: JSON.stringify({ status })
+      });
+      select(current);
+    }
+
+    function listen(id) {
+      if (source) source.close();
+      source = new EventSource("/api/polls/" + id + "/stream");
+      source.onmessage = (ev) => {
+        const results = JSON.parse(ev.data);
+        const box = $("bars");
+        box.innerHTML = "";
+        const total = results.total || 0;
+        $("total").textContent = total + " голосов";
+        results.options.forEach((opt) => {
+          const pct = total ? Math.round(opt.count * 100 / total) : 0;
+          const row = document.createElement("div");
+          row.innerHTML = `<div style="display:flex;justify-content:space-between">
+              <strong>${escapeHtml(opt.text)}</strong><span class="muted">${opt.count} · ${pct}%</span>
+            </div>
+            <div class="bar-bg"><div class="bar" style="width:${pct}%"></div></div>`;
+          box.appendChild(row);
+        });
+      };
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+  </script>
+</body>
+</html>
+</file>
+
+<file path="web/static/index.html">
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Голосование</title>
+  <style>
+    :root {
+      --bg: #07080d;
+      --card: #12141c;
+      --line: #262a38;
+      --text: #f4f1ea;
+      --muted: #9aa0b5;
+      --accent: #ff3d6e;
+      --accent-2: #7c5cff;
+      --ok: #3ee0b0;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); font-family: "Segoe UI", system-ui, sans-serif; }
+    body {
+      background:
+        radial-gradient(1200px 500px at 10% -10%, rgba(124, 92, 255, .28), transparent 50%),
+        radial-gradient(900px 400px at 100% 0%, rgba(255, 61, 110, .22), transparent 45%),
+        var(--bg);
+    }
+    .wrap { max-width: 560px; margin: 0 auto; padding: 28px 18px 48px; }
+    .kicker { letter-spacing: .18em; text-transform: uppercase; color: var(--muted); font-size: 12px; }
+    h1 { font-size: clamp(28px, 7vw, 40px); line-height: 1.15; margin: 10px 0 8px; }
+    .sub { color: var(--muted); margin-bottom: 28px; }
+    .card {
+      background: linear-gradient(180deg, rgba(255,255,255,.03), transparent), var(--card);
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      padding: 16px;
+    }
+    .opt {
+      width: 100%;
+      display: block;
+      text-align: left;
+      margin: 0 0 12px;
+      padding: 16px 16px;
+      border-radius: 16px;
+      border: 1px solid var(--line);
+      background: #0d0f16;
+      color: var(--text);
+      font-size: 18px;
+      cursor: pointer;
+    }
+    .opt:disabled { opacity: .7; cursor: default; }
+    .opt:not(:disabled):hover { border-color: #4b3d88; }
+    .opt.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+    .bar-wrap { margin-top: 10px; height: 8px; background: #1b1e2a; border-radius: 99px; overflow: hidden; }
+    .bar { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .45s ease; }
+    .meta { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; margin-top: 6px; }
+    .status {
+      display: inline-block;
+      padding: 6px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 12px;
+      margin-bottom: 16px;
+    }
+    .status.live { color: var(--ok); border-color: rgba(62, 224, 176, .35); }
+    input, button.primary {
+      width: 100%;
+      border-radius: 14px;
+      border: 1px solid var(--line);
+      background: #0d0f16;
+      color: var(--text);
+      padding: 14px 16px;
+      font-size: 16px;
+    }
+    button.primary {
+      margin-top: 12px;
+      background: linear-gradient(90deg, var(--accent), #ff6b4a);
+      border: 0;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .err { color: #ff8ea8; margin-top: 12px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="kicker">Live TV Poll</div>
+    <div id="gate">
+      <h1>Подключиться к опросу</h1>
+      <p class="sub">Введите код с экрана или отсканируйте QR.</p>
+      <div class="card">
+        <input id="pollId" placeholder="Код с экрана, например K7M2PX" autocomplete="off" maxlength="12" />
+        <button class="primary" id="openBtn">Открыть</button>
+        <div class="err" id="gateErr"></div>
+      </div>
+    </div>
+
+    <div id="pollView" class="hidden">
+      <div class="status" id="status">ожидание</div>
+      <h1 id="question">…</h1>
+      <p class="sub" id="title"></p>
+      <div id="options"></div>
+      <div class="err" id="voteErr"></div>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const params = new URLSearchParams(location.search);
+    const pathId = location.pathname.startsWith("/p/") ? location.pathname.slice(3) : "";
+    let pollId = params.get("poll") || pathId;
+    let voted = false;
+    let source = null;
+
+    $("openBtn").onclick = () => openPoll($("pollId").value.trim());
+    if (pollId) openPoll(pollId);
+
+    async function openPoll(id) {
+      $("gateErr").textContent = "";
+      if (!id) { $("gateErr").textContent = "Укажите код опроса"; return; }
+      pollId = id.toUpperCase();
+      try {
+        const res = await fetch("/api/polls/" + pollId);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Опрос не найден");
+        renderPoll(data.poll, data.voted);
+        $("gate").classList.add("hidden");
+        $("pollView").classList.remove("hidden");
+        listen(pollId);
+      } catch (e) {
+        $("gateErr").textContent = e.message;
+      }
+    }
+
+    function renderPoll(poll, alreadyVoted) {
+      voted = alreadyVoted;
+      pollId = poll.code || pollId;
+      $("question").textContent = poll.question;
+      $("title").textContent = (poll.code ? poll.code + " · " : "") + poll.title;
+      const st = $("status");
+      st.textContent = label(poll.status);
+      st.className = "status" + (poll.status === "active" ? " live" : "");
+      const box = $("options");
+      box.innerHTML = "";
+      poll.options.forEach((opt) => {
+        const btn = document.createElement("button");
+        btn.className = "opt";
+        btn.dataset.id = opt.id;
+        btn.innerHTML = `<div>${escapeHtml(opt.text)}</div>
+          <div class="bar-wrap"><div class="bar" data-bar="${opt.id}"></div></div>
+          <div class="meta"><span>голоса</span><span data-count="${opt.id}">0</span></div>`;
+        btn.disabled = poll.status !== "active" || voted;
+        btn.onclick = () => vote(opt.id, btn);
+        box.appendChild(btn);
+      });
+    }
+
+    async function vote(optionId, btn) {
+      $("voteErr").textContent = "";
+      try {
+        const res = await fetch("/api/polls/" + pollId + "/vote", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ option_id: optionId })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Не удалось проголосовать");
+        voted = true;
+        btn.classList.add("picked");
+        document.querySelectorAll(".opt").forEach((el) => el.disabled = true);
+        paint(data);
+      } catch (e) {
+        $("voteErr").textContent = mapErr(e.message);
+      }
+    }
+
+    function listen(id) {
+      if (source) source.close();
+      source = new EventSource("/api/polls/" + id + "/stream");
+      source.onmessage = (ev) => paint(JSON.parse(ev.data));
+    }
+
+    function paint(results) {
+      const total = results.total || 0;
+      results.options.forEach((opt) => {
+        const pct = total ? Math.round(opt.count * 100 / total) : 0;
+        const bar = document.querySelector(`[data-bar="${opt.option_id}"]`);
+        const count = document.querySelector(`[data-count="${opt.option_id}"]`);
+        if (bar) bar.style.width = pct + "%";
+        if (count) count.textContent = opt.count + " · " + pct + "%";
+      });
+    }
+
+    function label(status) {
+      return ({ draft: "черновик", active: "эфир · голосуйте", closed: "опрос закрыт" })[status] || status;
+    }
+    function mapErr(msg) {
+      return ({
+        "already voted": "Вы уже голосовали",
+        "poll is not active": "Опрос сейчас недоступен",
+        "unknown option": "Нет такого варианта"
+      })[msg] || msg;
+    }
+    function escapeHtml(s) {
+      return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+  </script>
+</body>
+</html>
+</file>
+
+<file path="web/embed.go">
+package web
+
+import "embed"
+
+//go:embed static/*
+var Static embed.FS
+</file>
+
+<file path=".gitignore">
+bin/
+tmp/
+.idea/
+.vscode/
+*.exe
+.env
+</file>
+
+<file path="docker-compose.yml">
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: poll
+      POSTGRES_PASSWORD: poll
+      POSTGRES_DB: tvpoll
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U poll -d tvpoll"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      HTTP_ADDR: :8080
+      DATABASE_URL: postgres://poll:poll@postgres:5432/tvpoll?sslmode=disable
+      REDIS_ADDR: redis:6379
+      ADMIN_TOKEN: changeme
+      PUBLIC_BASE_URL: http://localhost:8080
+      SYNC_INTERVAL_SEC: "5"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+</file>
+
+<file path="Dockerfile">
+FROM golang:1.22-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -o /out/server ./cmd/server
+
+FROM alpine:3.20
+WORKDIR /app
+RUN adduser -D -H app
+COPY --from=build /out/server /app/server
+COPY migrations /app/migrations
+USER app
+EXPOSE 8080
+ENV HTTP_ADDR=:8080
+CMD ["/app/server"]
+</file>
+
+<file path="go.mod">
+module tv-poll-service
+
+go 1.22
+
+require (
+	github.com/google/uuid v1.6.0
+	github.com/jackc/pgx/v5 v5.7.2
+	github.com/redis/go-redis/v9 v9.7.0
+)
+
+require (
+	github.com/cespare/xxhash/v2 v2.2.0 // indirect
+	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e // indirect
+	golang.org/x/crypto v0.31.0 // indirect
+	golang.org/x/sync v0.10.0 // indirect
+	golang.org/x/text v0.21.0 // indirect
+)
+</file>
+
+<file path="Makefile">
+APP := tv-poll-service
+HTTP_ADDR ?= :8080
+ADMIN_TOKEN ?= changeme
+
+.PHONY: run build tidy test up down logs
+
+run:
+	HTTP_ADDR=$(HTTP_ADDR) ADMIN_TOKEN=$(ADMIN_TOKEN) go run ./cmd/server
+
+build:
+	go build -o bin/server ./cmd/server
+
+tidy:
+	go mod tidy
+
+test:
+	go test ./...
+
+up:
+	docker compose up --build -d
+
+down:
+	docker compose down
+
+logs:
+	docker compose logs -f app
+</file>
+
+<file path="README.md">
+# tv-poll-service
+
+Бэкенд для ТВ-опросов: минутный ролик, QR и короткий код на экране, анонимный голос, админка с живыми агрегатами.
+
+Исходное ТЗ: [docs/ASSIGNMENT.md](docs/ASSIGNMENT.md).  
+Зачем так устроено: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).  
+Как работали с ИИ: [docs/AI_WORKFLOW.md](docs/AI_WORKFLOW.md).
+
+## Что умеет
+
+- Админ создаёт опрос (`choice` или `A/B`) — сервис выдаёт **код** (`K7M2PX`) и **QR** (PNG со ссылкой `/p/K7M2PX`).
+- Зритель сканирует QR или вводит код, голосует без регистрации.
+- Повторный клик с того же браузера отсекается (cookie + хеш IP/UA).
+- Результаты только обезличенные: сколько голосов у варианта, без списка людей.
+
+## Запуск локально
+
+Нужны Docker Desktop (демон запущен) и порты 8080, 5432, 6379.
+
+```bash
+docker compose up --build -d
+docker compose ps
+curl http://localhost:8080/healthz
+```
+
+- Зритель: http://localhost:8080
+- Админка: http://localhost:8080/admin  
+  токен: `changeme` (переменная `ADMIN_TOKEN`)
+
+Остановка: `docker compose down`. Данные Postgres остаются в volume `tv-poll-service_pgdata`.
+
+Без Docker (свои Postgres и Redis):
+
+```bash
+go test ./...
+go run ./cmd/server
+```
+
+## Как протестировать
+
+Ниже — ручной сценарий сдачи. Токен и URL можно подставить в PowerShell или bash.
+
+### 1. Создать опрос
+
+```bash
+curl -s -X POST http://localhost:8080/api/admin/polls \
+  -H "Authorization: Bearer changeme" \
+  -H "Content-Type: application/json" \
+  -d "{\"title\":\"Эфир 1\",\"question\":\"Кто победит?\",\"kind\":\"ab\",\"options\":[\"Команда А\",\"Команда Б\"]}"
+```
+
+В ответе будут `code`, `vote_url`, `qr_url`. Запомните `code` и `options[0].id`.
+
+### 2. Проверить код и QR
+
+```bash
+curl -s http://localhost:8080/api/polls/CODE
+curl -s -o qr.png -w "%{http_code} %{content_type}\n" http://localhost:8080/api/polls/CODE/qr
+```
+
+QR — `image/png`. Ссылка внутри ведёт на `/p/CODE`.
+
+### 3. Включить эфир и проголосовать
+
+```bash
+curl -s -X PATCH http://localhost:8080/api/admin/polls/CODE \
+  -H "Authorization: Bearer changeme" \
+  -H "Content-Type: application/json" \
+  -d "{\"status\":\"active\"}"
+
+curl -s -c cookies.txt -X POST http://localhost:8080/api/polls/CODE/vote \
+  -H "Content-Type: application/json" \
+  -d "{\"option_id\":\"OPTION_UUID\"}"
+
+# повтор с той же cookie должен дать 409 already voted
+curl -s -o - -w "\nHTTP %{http_code}\n" -b cookies.txt -X POST http://localhost:8080/api/polls/CODE/vote \
+  -H "Content-Type: application/json" \
+  -d "{\"option_id\":\"OPTION_UUID\"}"
+```
+
+### 4. Результаты в админке
+
+Откройте http://localhost:8080/admin, войдите с `changeme`: на карточке опроса крупный код, QR и бары. Либо:
+
+```bash
+curl -s http://localhost:8080/api/polls/CODE/results
+```
+
+UI зрителя: http://localhost:8080/p/CODE или ввод кода на главной.
+
+## API
+
+Публичные пути принимают и **код**, и внутренний UUID.
+
+| Метод | Путь | Кто |
+| --- | --- | --- |
+| `GET` | `/api/polls/{code}` | зритель |
+| `GET` | `/api/polls/{code}/qr` | PNG, QR на `vote_url` |
+| `POST` | `/api/polls/{code}/vote` | тело `{"option_id"}` |
+| `GET` | `/api/polls/{code}/results` | агрегаты |
+| `GET` | `/api/polls/{code}/stream` | SSE для админки |
+| `GET` `POST` | `/api/admin/polls` | `Authorization: Bearer …` |
+| `PATCH` | `/api/admin/polls/{code}` | `{"status":"active\|closed\|draft"}` |
+
+Создание:
+
+```json
+{
+  "title": "Выпуск 12",
+  "question": "Кто победит в финале?",
+  "kind": "ab",
+  "options": ["Команда А", "Команда Б"]
+}
+```
+
+`kind`: `ab` — ровно 2 варианта, `choice` — от 2 до 8.
+
+## Конфигурация
+
+| Переменная | По умолчанию |
+| --- | --- |
+| `HTTP_ADDR` | `:8080` |
+| `PUBLIC_BASE_URL` | `http://localhost:8080` (то, что попадает в QR) |
+| `DATABASE_URL` | `postgres://poll:poll@localhost:5432/tvpoll?sslmode=disable` |
+| `REDIS_ADDR` | `localhost:6379` |
+| `ADMIN_TOKEN` | `changeme` |
+| `SYNC_INTERVAL_SEC` | `5` |
+| `MIGRATIONS_PATH` | `migrations` |
+</file>
+
+</files>

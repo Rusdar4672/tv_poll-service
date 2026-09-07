@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TV Poll — Админ</title>
+  <style>
+    :root {
+      --bg: #08090e;
+      --panel: #11131b;
+      --line: #262a38;
+      --text: #f6f3ec;
+      --muted: #97a0b5;
+      --accent: #ff3d6e;
+      --violet: #7c5cff;
+      --ok: #3ee0b0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background:
+        radial-gradient(900px 400px at 0% 0%, rgba(124,92,255,.22), transparent 50%),
+        var(--bg);
+    }
+    header {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 18px 24px; border-bottom: 1px solid var(--line);
+    }
+    .brand { letter-spacing: .16em; text-transform: uppercase; font-size: 12px; color: var(--muted); }
+    main { display: grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 64px); }
+    aside { border-right: 1px solid var(--line); padding: 18px; }
+    section { padding: 24px; }
+    h1 { margin: 0 0 8px; font-size: 32px; }
+    h2 { font-size: 16px; margin: 0 0 12px; }
+    .muted { color: var(--muted); }
+    input, textarea, select, button {
+      width: 100%; padding: 11px 12px; margin: 0 0 10px;
+      border-radius: 12px; border: 1px solid var(--line);
+      background: #0c0e15; color: var(--text); font: inherit;
+    }
+    button { cursor: pointer; }
+    .btn { background: linear-gradient(90deg, var(--accent), #ff7048); border: 0; font-weight: 700; }
+    .btn.ghost { background: transparent; }
+    .item {
+      padding: 12px; border: 1px solid var(--line); border-radius: 12px;
+      margin-bottom: 8px; cursor: pointer;
+    }
+    .item.active { border-color: var(--violet); }
+    .pill { display: inline-block; font-size: 11px; padding: 3px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+    .pill.live { color: var(--ok); border-color: rgba(62,224,176,.4); }
+    .row { display: flex; gap: 8px; }
+    .row > * { flex: 1; }
+    .board { display: grid; grid-template-columns: 1.4fr .8fr; gap: 18px; }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 18px; }
+    .bar-bg { height: 14px; background: #1b1e2a; border-radius: 99px; overflow: hidden; margin: 8px 0 14px; }
+    .bar { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--violet)); transition: width .4s ease; }
+    #qr { width: 100%; border-radius: 12px; background: #fff; }
+    .hidden { display: none; }
+    .err { color: #ff8ea8; min-height: 1.2em; }
+    .code {
+      font-size: 42px;
+      letter-spacing: .22em;
+      font-weight: 800;
+      margin: 10px 0 8px;
+    }
+    @media (max-width: 960px) {
+      main, .board { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">TV Poll Control</div>
+    <div class="muted" id="who">нужен токен</div>
+  </header>
+
+  <div id="login" class="card" style="max-width:420px;margin:48px auto;">
+    <h2>Вход продюсера</h2>
+    <p class="muted">Токен из переменной ADMIN_TOKEN</p>
+    <input id="token" type="password" placeholder="ADMIN_TOKEN" />
+    <button class="btn" id="loginBtn">Войти</button>
+    <div class="err" id="loginErr"></div>
+  </div>
+
+  <main id="app" class="hidden">
+    <aside>
+      <h2>Опросы</h2>
+      <div id="list"></div>
+      <hr style="border-color:var(--line);border-style:solid;margin:18px 0" />
+      <h2>Новый опрос</h2>
+      <input id="title" placeholder="Название (в эфире)" />
+      <input id="question" placeholder="Вопрос зрителям" />
+      <select id="kind">
+        <option value="choice">Несколько вариантов</option>
+        <option value="ab">A / B</option>
+      </select>
+      <textarea id="options" rows="4" placeholder="Варианты, каждый с новой строки"></textarea>
+      <button class="btn" id="createBtn">Создать черновик</button>
+      <div class="err" id="createErr"></div>
+    </aside>
+    <section>
+      <div id="empty" class="muted">Выберите опрос слева</div>
+      <div id="detail" class="hidden">
+        <div class="pill" id="status"></div>
+        <div class="code" id="code">------</div>
+        <h1 id="q"></h1>
+        <p class="muted" id="t"></p>
+        <div class="row" style="max-width:520px;margin:16px 0 22px">
+          <button class="btn" id="startBtn">В эфир</button>
+          <button class="btn ghost" id="closeBtn">Закрыть</button>
+        </div>
+        <div class="board">
+          <div class="card">
+            <h2>Живые результаты</h2>
+            <div id="bars"></div>
+            <div class="muted" id="total">0 голосов</div>
+          </div>
+          <div class="card">
+            <h2>Для эфира</h2>
+            <p class="muted">Код на экране и QR ведут на одну ссылку. Зритель может ввести код вручную.</p>
+            <img id="qr" alt="QR" />
+            <p class="muted" id="link"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let token = localStorage.getItem("admin_token") || "";
+    let polls = [];
+    let current = null;
+    let source = null;
+
+    if (token) enter();
+    $("loginBtn").onclick = () => {
+      token = $("token").value.trim();
+      if (!token) return;
+      localStorage.setItem("admin_token", token);
+      enter();
+    };
+    $("createBtn").onclick = createPoll;
+    $("startBtn").onclick = () => setStatus("active");
+    $("closeBtn").onclick = () => setStatus("closed");
+
+    async function enter() {
+      $("loginErr").textContent = "";
+      try {
+        await load();
+        $("login").classList.add("hidden");
+        $("app").classList.remove("hidden");
+        $("who").textContent = "админ · online";
+      } catch (e) {
+        $("loginErr").textContent = "Неверный токен";
+        localStorage.removeItem("admin_token");
+      }
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + token,
+          ...(opts.headers || {})
+        }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      return data;
+    }
+
+    async function load() {
+      polls = await api("/api/admin/polls");
+      const box = $("list");
+      box.innerHTML = "";
+      polls.forEach((p) => {
+        const el = document.createElement("div");
+        el.className = "item" + (current && current.id === p.id ? " active" : "");
+        el.innerHTML = `<strong>${escapeHtml(p.code || "------")}</strong> · ${escapeHtml(p.title)}<br><span class="pill ${p.status === "active" ? "live" : ""}">${p.status}</span> <span class="pill">${p.kind === "ab" ? "A/B" : "choice"}</span>`;
+        el.onclick = () => select(p);
+        box.appendChild(el);
+      });
+    }
+
+    function select(poll) {
+      current = poll;
+      $("empty").classList.add("hidden");
+      $("detail").classList.remove("hidden");
+      $("code").textContent = poll.code || "------";
+      $("q").textContent = poll.question;
+      $("t").textContent = poll.title + " · " + (poll.kind === "ab" ? "A/B" : "несколько вариантов");
+      $("status").textContent = poll.status;
+      $("status").className = "pill" + (poll.status === "active" ? " live" : "");
+      const url = poll.vote_url || (location.origin + "/p/" + poll.code);
+      $("link").textContent = url;
+      $("qr").src = poll.qr_url || ("/api/polls/" + poll.code + "/qr");
+      load();
+      listen(poll.code || poll.id);
+    }
+
+    async function createPoll() {
+      $("createErr").textContent = "";
+      const options = $("options").value.split("\n").map((s) => s.trim()).filter(Boolean);
+      try {
+        const poll = await api("/api/admin/polls", {
+          method: "POST",
+          body: JSON.stringify({
+            title: $("title").value.trim(),
+            question: $("question").value.trim(),
+            kind: $("kind").value,
+            options
+          })
+        });
+        $("title").value = $("question").value = $("options").value = "";
+        await load();
+        select(poll);
+      } catch (e) {
+        $("createErr").textContent = "Нужны название, вопрос и минимум 2 варианта";
+      }
+    }
+
+    async function setStatus(status) {
+      if (!current) return;
+      current = await api("/api/admin/polls/" + current.id, {
+        method: "PATCH",
+        body: JSON.stringify({ status })
+      });
+      select(current);
+    }
+
+    function listen(id) {
+      if (source) source.close();
+      source = new EventSource("/api/polls/" + id + "/stream");
+      source.onmessage = (ev) => {
+        const results = JSON.parse(ev.data);
+        const box = $("bars");
+        box.innerHTML = "";
+        const total = results.total || 0;
+        $("total").textContent = total + " голосов";
+        results.options.forEach((opt) => {
+          const pct = total ? Math.round(opt.count * 100 / total) : 0;
+          const row = document.createElement("div");
+          row.innerHTML = `<div style="display:flex;justify-content:space-between">
+              <strong>${escapeHtml(opt.text)}</strong><span class="muted">${opt.count} · ${pct}%</span>
+            </div>
+            <div class="bar-bg"><div class="bar" style="width:${pct}%"></div></div>`;
+          box.appendChild(row);
+        });
+      };
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+  </script>
+</body>
+</html>
